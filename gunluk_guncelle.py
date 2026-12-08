@@ -38,6 +38,10 @@ ANALIZ_HEADERS = [
 ]
 
 
+class RateLimitError(Exception):
+    pass
+
+
 def fmt_odd(val):
     if val is None or val == "":
         return ""
@@ -69,6 +73,8 @@ def load_existing_keys(path: str, div_col: str, date_col: str, home_col: str, aw
 
 
 def append_rows(path: str, headers: list, new_rows: list):
+    if not new_rows:
+        return
     file_exists = os.path.exists(path)
     with open(path, "a", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=headers, delimiter=";")
@@ -92,6 +98,8 @@ def get_odds_for_fixture(fixture_id: int) -> dict:
                 params={"fixture": fixture_id},
                 timeout=30
             )
+            if resp.status_code == 429:
+                raise RateLimitError("Oran sorgusunda 429 Too Many Requests alındı.")
             if resp.status_code != 200:
                 continue
             data = resp.json().get("response", [])
@@ -137,6 +145,8 @@ def get_odds_for_fixture(fixture_id: int) -> dict:
 
             if any(odds_out.values()):
                 return odds_out
+        except RateLimitError:
+            raise
         except Exception:
             continue
     return odds_out
@@ -174,7 +184,7 @@ def build_rows(item: dict, existing_keys: set):
         return None
 
     odds = get_odds_for_fixture(fix_id)
-    time.sleep(0.2)
+    time.sleep(0.25)
 
     ham_row = {
         "Date": tarih,
@@ -240,25 +250,36 @@ if __name__ == "__main__":
         ]
 
     existing_keys = load_existing_keys(ANALIZ_FILE, "LİG", "TARİH", "EV SAHİBİ", "DEPLASMAN")
-    all_ham = []
-    all_analiz = []
+    total_added = 0
 
-    for d_str in dates:
-        resp = requests.get(f"{BASE_URL}/fixtures", headers=HEADERS, params={"date": d_str}, timeout=30)
-        resp.raise_for_status()
-        items = resp.json().get("response", [])
-        day_count = 0
-        for it in items:
-            res = build_rows(it, existing_keys)
-            if res:
-                h_row, a_row = res
-                all_ham.append(h_row)
-                all_analiz.append(a_row)
-                day_count += 1
-        print(f"Tarih: {d_str} | Eklenen yeni maç: {day_count}")
+    for idx, d_str in enumerate(dates):
+        if idx > 0:
+            time.sleep(2)
 
-    if all_ham:
-        append_rows(HAM_VERI_FILE, HAM_VERI_HEADERS, all_ham)
-        append_rows(ANALIZ_FILE, ANALIZ_HEADERS, all_analiz)
+        try:
+            resp = requests.get(f"{BASE_URL}/fixtures", headers=HEADERS, params={"date": d_str}, timeout=30)
+            if resp.status_code == 429:
+                print(f"UYARI: {d_str} için 429 Too Many Requests alındı; şu ana kadarki veriler korunuyor.")
+                break
+            resp.raise_for_status()
+            items = resp.json().get("response", [])
 
-    print(f"Toplam yeni satır eklendi: {len(all_analiz)}")
+            day_ham = []
+            day_analiz = []
+            for it in items:
+                res = build_rows(it, existing_keys)
+                if res:
+                    h_row, a_row = res
+                    day_ham.append(h_row)
+                    day_analiz.append(a_row)
+
+            append_rows(HAM_VERI_FILE, HAM_VERI_HEADERS, day_ham)
+            append_rows(ANALIZ_FILE, ANALIZ_HEADERS, day_analiz)
+            total_added += len(day_analiz)
+            print(f"Tarih: {d_str} | Eklenen yeni maç: {len(day_analiz)}")
+
+        except RateLimitError:
+            print(f"UYARI: {d_str} sırasında oran/istek sınırına (429) takılındı; o ana kadarki veriler kaydedildi.")
+            break
+
+    print(f"Toplam yeni satır eklendi: {total_added}")
